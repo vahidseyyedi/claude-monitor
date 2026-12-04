@@ -1,0 +1,7 @@
+# Caddy in front of the server (needs a domain pointing at the machine).
+# Caddy terminates https and sets X-Forwarded-Proto, which the server uses to mark
+# the login cookie Secure; the Host header is preserved, so CM_ALLOWED_HOSTS must
+# contain exactly this host name.
+monitor.example.com {
+    reverse_proxy 127.0.0.1:8765
+}

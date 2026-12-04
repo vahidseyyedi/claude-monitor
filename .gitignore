@@ -16,3 +16,5 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+# deploy: never commit a real token
+deploy/*.local

@@ -1,0 +1,34 @@
+# For a Linux box (home server, Raspberry Pi, any VPS):
+#   sudo cp deploy/claude-monitor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now claude-monitor
+#
+# CM_TOKEN is the password for the whole server. Keeping it in this file is fine on a
+# single-user box; on a shared one, put it in /etc/claude-monitor.env (mode 0600) and
+# uncomment EnvironmentFile= instead of the CM_TOKEN line below.
+[Unit]
+Description=Claude Monitor server
+After=network.target
+
+[Service]
+User=claude-monitor
+WorkingDirectory=/opt/claude-monitor/server
+ExecStart=/usr/bin/python3 server.py
+# EnvironmentFile=-/etc/claude-monitor.env
+Environment=CM_HOST=127.0.0.1
+Environment=CM_PORT=8765
+Environment=CM_DATA_DIR=/var/lib/claude-monitor
+Environment=CM_ALLOWED_HOSTS=monitor.example.com
+Environment=CM_TOKEN=CHANGE-ME-LONG-RANDOM
+StateDirectory=claude-monitor
+Restart=on-failure
+RestartSec=3
+
+# The server only needs its own data folder; everything else is read-only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/claude-monitor
+
+[Install]
+WantedBy=multi-user.target
