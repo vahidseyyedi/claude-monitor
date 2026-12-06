@@ -1,12 +1,16 @@
 {
   "manifest_version": 3,
   "name": "Claude Multi-Account Monitor",
-  "version": "1.0.0",
-  "description": "Watches claude.ai tabs for usage-limit status and last activity, and reports them to a local monitor server.",
+  "version": "1.2.0",
+  "description": "Watches claude.ai tabs for usage-limit status and last activity, and reports them to a monitor server (local or hosted).",
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": [
     "https://claude.ai/*",
     "http://localhost:8765/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"

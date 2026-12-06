@@ -5,19 +5,75 @@
 داشبورد: http://localhost:8765
 """
 
+import hmac
+import http.cookies
+import http.server
+import io
 import json
 import os
 import re
 import html as htmllib
-import http.server
-import socketserver
 import sys
+import threading
 import uuid as uuidlib
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from email.message import Message
+from urllib.parse import parse_qs, urlparse
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status.json")
-PORT = 8765
+# ---------------------------------------------------------------------------
+# Configuration (all optional, set as environment variables)
+#   CM_HOST           bind address for the built-in server   (default 127.0.0.1)
+#   CM_PORT           port for the built-in server           (default 8765)
+#   CM_DATA_DIR       folder that holds status.json          (default: next to this file)
+#   CM_TOKEN          shared secret. REQUIRED as soon as the server is reachable
+#                     from anything other than this machine
+#   CM_ALLOWED_HOSTS  extra Host header values, comma separated, e.g.
+#                     "monitor.example.com,you.pythonanywhere.com"  ("*" = any host)
+#
+# Local use is unchanged: with no variables set the server listens on
+# 127.0.0.1:8765, needs no token and accepts localhost/127.0.0.1 only.
+# ---------------------------------------------------------------------------
+
+
+def _env(name, default=""):
+    return os.environ.get(name, "").strip() or default
+
+
+def _env_port(name, default):
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a whole number, got {raw!r}") from None
+    if not 0 < value < 65536:
+        raise RuntimeError(f"{name} must be a port between 1 and 65535, got {value}")
+    return value
+
+
+HOST = _env("CM_HOST", "127.0.0.1")
+PORT = _env_port("CM_PORT", 8765)
+DATA_DIR = os.path.abspath(_env("CM_DATA_DIR") or os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(DATA_DIR, "status.json")
+TOKEN = _env("CM_TOKEN")
+COOKIE_NAME = "cm_token"
+MAX_TOKEN_LEN = 512          # real tokens are far shorter; anything longer is noise
+DB_LOCK = threading.RLock()  # report/rename/note... are read-modify-write on one JSON file
+
+
+def is_loopback(host):
+    """True for a host name/address that cannot be reached from another machine."""
+    host = (host or "").strip().strip("[]").lower()
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def host_name(host_header):
+    """Host header without the port; IPv6 literals are handled by urlparse."""
+    try:
+        return (urlparse("//" + (host_header or "")).hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 def make_streams_utf8():
@@ -54,6 +110,7 @@ def load_db():
 
 def save_db(db):
     # اول توی فایل موقت می‌نویسیم و بعد جابه‌جا می‌کنیم، تا قطع برق/کرش وسط نوشتن فایل رو نصفه نذاره.
+    os.makedirs(DATA_DIR, exist_ok=True)
     tmp = DB_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(db, f, ensure_ascii=False, indent=2)
@@ -1616,18 +1673,48 @@ def render_dashboard(db):
 
 # فقط خودِ داشبورد و اکستنشن حق دارن با این سرور حرف بزنن. قبلاً Access-Control-Allow-Origin: * بود،
 # یعنی هر سایتی که توی مرورگر باز میشد میتونست /export/all (کل تاریخچه‌ی چت‌ها) رو بخونه یا /report بفرسته.
-ALLOWED_HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # جلوگیری از DNS rebinding
-ALLOWED_ORIGINS = {f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}"}
+DEFAULT_HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}  # blocks DNS rebinding
+EXTRA_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("CM_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+}
+ANY_HOST = "*" in EXTRA_HOSTS
+ALLOWED_HOSTS = DEFAULT_HOSTS | EXTRA_HOSTS
+# Reachable from the network => a token is mandatory; without one every request gets 401
+# and the built-in server refuses to start at all (fail closed, never fail open).
+PUBLIC_MODE = ANY_HOST or bool(EXTRA_HOSTS)
+# Every allowed Host may appear as an http or https Origin (the dashboard is same-origin).
+ALLOWED_ORIGINS = {
+    f"{scheme}://{host}"
+    for host in ALLOWED_HOSTS
+    if host != "*"
+    for scheme in ("http", "https")
+}
 MAX_BODY_BYTES = 50 * 1024 * 1024
+COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 
-# بعد از بستن سرور، پورت تا حدود یک دقیقه توی حالت TIME_WAIT می‌مونه و اجرای دوباره با
-# "Address already in use" می‌ترکید. روی لینوکس/مک SO_REUSEADDR این رو حل می‌کنه. روی ویندوز نه:
-# اونجا SO_REUSEADDR اجازه میده یه پروسه‌ی دیگه هم روی همون پورت گوش بده.
-socketserver.TCPServer.allow_reuse_address = os.name != "nt"
+
+class _Server(http.server.ThreadingHTTPServer):
+    """Threaded, so one slow report cannot block the dashboard.
+
+    SO_REUSEADDR lets a restart bind while the old socket is in TIME_WAIT; that is
+    what we want on Linux/macOS. On Windows it also lets a second process bind the
+    same port, leaving the old server answering, so it stays off there.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
 
 
 def origin_allowed(origin):
-    return origin in ALLOWED_ORIGINS or (isinstance(origin, str) and origin.startswith("chrome-extension://"))
+    if not isinstance(origin, str):
+        return False
+    if origin.startswith("chrome-extension://"):
+        return True
+    if ANY_HOST and origin.startswith(("http://", "https://")):
+        return True
+    return origin in ALLOWED_ORIGINS
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1637,17 +1724,84 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if origin and origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Monitor-Token, Authorization")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        # Chat history and usage numbers must not sit in a browser or proxy cache.
+        self.send_header("Cache-Control", "no-store")
 
     def _allowed(self):
         host = (self.headers.get("Host") or "").lower()
-        if host not in ALLOWED_HOSTS:
+        if not ANY_HOST and host not in ALLOWED_HOSTS:
             return False
         origin = self.headers.get("Origin")  # بدون Origin = باز کردن مستقیم تو مرورگر، curl، یا درخواست هم‌مبدأ
         return origin is None or origin_allowed(origin)
+
+    def _supplied_tokens(self):
+        """Token can come from: X-Monitor-Token header, Authorization: Bearer, the login
+        cookie (set by visiting /?token=...), or a ?token= query parameter (for clients
+        that can only be given a URL, e.g. the widget)."""
+        found = []
+        h = self.headers.get("X-Monitor-Token")
+        if h:
+            found.append(h.strip())
+        a = self.headers.get("Authorization") or ""
+        if a.lower().startswith("bearer "):
+            found.append(a[7:].strip())
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie:
+            try:
+                jar = http.cookies.SimpleCookie(raw_cookie)
+                if COOKIE_NAME in jar:
+                    found.append(jar[COOKIE_NAME].value)
+            except http.cookies.CookieError:
+                pass
+        q = parse_qs(urlparse(self.path).query).get("token")
+        if q:
+            found.append(q[0])
+        return found
+
+    def _authed(self):
+        """Local-only mode stays open; public mode always needs the token."""
+        if not TOKEN:
+            return not PUBLIC_MODE
+        want = TOKEN.encode("utf-8")
+        return any(
+            hmac.compare_digest(token.encode("utf-8"), want)
+            for token in self._supplied_tokens()
+            if token and len(token) <= MAX_TOKEN_LEN
+        )
+
+    def _is_https(self):
+        """Behind a reverse proxy the scheme arrives in X-Forwarded-Proto."""
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto:
+            return proto == "https"
+        return not is_loopback(host_name(self.headers.get("Host")))
+
+    def _auth_cookie(self):
+        """A year-long HttpOnly cookie, set once the token has been proven."""
+        jar = http.cookies.SimpleCookie()
+        jar[COOKIE_NAME] = TOKEN
+        morsel = jar[COOKIE_NAME]
+        morsel["path"] = "/"
+        morsel["httponly"] = True
+        morsel["samesite"] = "Strict"
+        morsel["max-age"] = COOKIE_MAX_AGE
+        if self._is_https():
+            morsel["secure"] = True
+        return morsel.OutputString()
+
+    def _unauthorized(self):
+        body = b"unauthorized"
+        self.send_response(401)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
 
     def _reject(self):
         body = b"forbidden"
@@ -1691,6 +1845,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._allowed():
             self._reject()
             return
+        if not self._authed():
+            self._unauthorized()
+            return
+        with DB_LOCK:
+            self._do_post_locked()
+
+    def _do_post_locked(self):
         path = urlparse(self.path).path
 
         if path == "/report":
@@ -1922,16 +2083,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._allowed():
             self._reject()
             return
-        if self.path in ("/", "/dashboard"):
-            db = load_db()
+        if not self._authed():
+            self._unauthorized()
+            return
+        path = urlparse(self.path).path
+        if TOKEN and path in ("/", "/dashboard") and parse_qs(urlparse(self.path).query).get("token"):
+            # First visit with ?token=...: store it in a cookie and redirect to the clean
+            # URL, so the token does not stay in the address bar or the browser history.
+            self.send_response(302)
+            self.send_header("Set-Cookie", self._auth_cookie())
+            self.send_header("Location", path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/health":
+            # Cheap probe for the extension popup and for curl in the setup guide.
+            self._send_json({"ok": True, "service": "claude-monitor"})
+        elif path in ("/", "/dashboard"):
+            with DB_LOCK:
+                db = load_db()
             body = render_dashboard(db).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self._cors()
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/export/all":
-            db = load_db()
+        elif path == "/export/all":
+            with DB_LOCK:
+                db = load_db()
             body = json.dumps(db, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1939,8 +2118,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._cors()
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/export/files":
-            db = load_db()
+        elif path == "/export/files":
+            with DB_LOCK:
+                db = load_db()
             all_files = []
             for label, info in db.items():
                 for chat_url, chat in (info.get("chats") or {}).items():
@@ -1966,8 +2146,94 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# ---------------------------------------------------------------------------
+# WSGI entry point: same Handler logic, so the app can run on any WSGI host
+# (PythonAnywhere free tier, gunicorn, uwsgi...). `application` is what they look for.
+# ---------------------------------------------------------------------------
+class _WsgiShim(Handler):
+    """A Handler that is fed from a WSGI environ instead of a socket."""
+
+    def __init__(self, environ):  # noqa: deliberately not calling BaseHTTPRequestHandler.__init__
+        self.headers = Message()
+        for key, value in environ.items():
+            if key.startswith("HTTP_"):
+                self.headers[key[5:].replace("_", "-").title()] = value
+        if environ.get("CONTENT_TYPE"):
+            self.headers["Content-Type"] = environ["CONTENT_TYPE"]
+        if environ.get("CONTENT_LENGTH"):
+            self.headers["Content-Length"] = environ["CONTENT_LENGTH"]
+        qs = environ.get("QUERY_STRING", "")
+        self.path = (environ.get("PATH_INFO") or "/") + (("?" + qs) if qs else "")
+        self.command = environ.get("REQUEST_METHOD", "GET")
+        self.rfile = environ.get("wsgi.input") or io.BytesIO(b"")
+        self.wfile = io.BytesIO()
+        self._status = 200
+        self._out_headers = []
+
+    def send_response(self, code, message=None):
+        self._status = code
+
+    def send_header(self, keyword, value):
+        self._out_headers.append((keyword, str(value)))
+
+    def end_headers(self):
+        pass
+
+
+_STATUS_TEXT = {
+    200: "OK",
+    204: "No Content",
+    302: "Found",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    500: "Internal Server Error",
+}
+
+
+def application(environ, start_response):
+    """WSGI entry point: PythonAnywhere, gunicorn, uwsgi, mod_wsgi..."""
+    shim = _WsgiShim(environ)
+    method = shim.command.upper()
+    handler = {"GET": shim.do_GET, "HEAD": shim.do_GET, "POST": shim.do_POST, "OPTIONS": shim.do_OPTIONS}.get(method)
+    if handler is None:
+        start_response("405 Method Not Allowed", [("Content-Length", "0")])
+        return [b""]
+    try:
+        handler()
+    except Exception as exc:  # never leak a traceback to the client
+        errors = environ.get("wsgi.errors") or sys.stderr
+        errors.write(f"claude-monitor error: {exc!r}\n")
+        start_response(
+            "500 Internal Server Error",
+            [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", "5")],
+        )
+        return [b"error"]
+    body = shim.wfile.getvalue()
+    headers = [(k, v) for k, v in shim._out_headers if k.lower() != "content-length"]
+    headers.append(("Content-Length", str(len(body))))
+    start_response(f"{shim._status} {_STATUS_TEXT.get(shim._status, 'OK')}", headers)
+    return [b"" if method == "HEAD" else body]
+
+
 if __name__ == "__main__":
     make_streams_utf8()
-    with socketserver.TCPServer(("localhost", PORT), Handler) as httpd:
-        print(f"سرور روشن شد: http://localhost:{PORT}")
+    if (PUBLIC_MODE or not is_loopback(HOST)) and not TOKEN:
+        sys.exit(
+            "Refusing to start without CM_TOKEN: this server would be reachable from the\n"
+            "network, and every visitor could read your stored chats.\n"
+            "Set CM_TOKEN to a long random value, or keep the defaults (CM_HOST=127.0.0.1,\n"
+            "no CM_ALLOWED_HOSTS) for local-only use."
+        )
+    os.makedirs(DATA_DIR, exist_ok=True)
+    httpd = _Server((HOST, PORT), Handler)
+    print(
+        f"server running: http://{HOST}:{PORT}  "
+        f"(auth: {'token required' if TOKEN else 'none, loopback only'})"
+    )
+    try:
         httpd.serve_forever()
+    finally:
+        httpd.server_close()

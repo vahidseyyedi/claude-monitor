@@ -9,7 +9,10 @@ A local dashboard for tracking usage of multiple free-tier Claude (claude.ai) ac
 1. **Browser extension (Chrome/Chromium/Edge)** — runs inside your open `claude.ai` tabs, reads the 5-hour session and weekly usage percentages, and reports them to a local server.
 2. **Local Python server** — runs on your own machine (`http://localhost:8765`), stores the data reported by the extension for every account, and serves a web dashboard.
 
-No data ever leaves your machine — everything is fully local.
+By default nothing leaves your machine: the extension talks to a server on your own
+computer. If you want the dashboard on a phone or another PC, the same server can also
+run on a host you control — see [DEPLOY.md](./DEPLOY.md). That mode is opt-in, needs a
+shared token, and is not required for normal use.
 
 ---
 
@@ -23,7 +26,8 @@ No data ever leaves your machine — everything is fully local.
 - A simple web dashboard with one card per account, color-coded (green/yellow/red) by usage level.
 - One-click server launch (a desktop icon on Linux, Desktop and Start Menu shortcuts on Windows) — no need to open a terminal every time.
 - Reset times are shown in **your computer's local time zone** and match the countdown next to them.
-- **Local and locked down**: the server listens on `localhost` only and answers only the dashboard and the extension, so other websites open in your browser cannot read your chat history.
+- **Local and locked down**: by default the server listens on `localhost` only and answers only the dashboard and the extension, so other websites open in your browser cannot read your chat history.
+- **Optional hosted mode**: run the same server on a free PythonAnywhere account, a VPS, or behind a Cloudflare Tunnel, and point each Chrome profile at it from the extension popup (server URL + shared token). Step-by-step guide: [DEPLOY.md](./DEPLOY.md).
 - **Safe storage**: data is saved atomically, and an incomplete report (e.g. a failed chat fetch, or a tab that has not seen the usage stream yet) never wipes previously stored chats or usage numbers.
 
 ---
@@ -68,6 +72,21 @@ For each account you're logged into `claude.ai` with (e.g. across different Chro
 This label is only used to tell accounts apart on your dashboard and is never sent anywhere except your own local server.
 
 > Note: for security the server sanitizes labels: quotes (`"` and `'`), backticks, `<`, `>`, `&`, backslashes and control characters are removed, `::` becomes `:`, and the label is cut to 60 characters. Prefer simple names (e.g. `acc1`, `work`). If nothing is left after cleaning, the label becomes "unnamed".
+
+#### Server address and token
+
+The popup also holds where to send the reports:
+
+- **Local server (default):** leave the address as `http://localhost:8765` and the token empty.
+- **Hosted server:** enter the server URL (e.g. `https://yourname.pythonanywhere.com`), paste the `CM_TOKEN` value, press **Save** and accept the one-time permission prompt.
+
+**Test connection** calls `/health` and reports the result before you rely on it: 401 means
+the token is wrong, 403 means the host is not in `CM_ALLOWED_HOSTS`, a network error
+means the URL or the server is wrong. The last report's time and status stay visible in
+the popup, and a failed report puts a red `!` on the toolbar icon.
+
+The URL and token are stored per Chrome profile (`chrome.storage.local`) and are only
+sent to that server, as `X-Monitor-Token`.
 
 ### Step 2: Set up the local server
 
@@ -142,6 +161,22 @@ Then open `http://localhost:8765` in your browser.
 3. Go back to the dashboard (`http://localhost:8765`) and refresh; a card for that account should appear with the label you chose.
 4. If nothing shows up, open the browser console on the claude.ai tab (press F12) and look for `[ClaudeMonitor:...]` log lines to spot the error (usually means the server isn't running).
 
+### Step 4 (optional): run the server on a host
+
+Everything above assumes the server runs on the same machine as the browser. If you
+want to read your usage from another device (phone, laptop, a desktop widget), the same
+server can run on a host you control:
+
+1. Follow [DEPLOY.md](./DEPLOY.md) to deploy it (PythonAnywhere free tier, a VPS, or
+   Cloudflare Tunnel) with a `CM_TOKEN`.
+2. In every Chrome profile, put that URL and token in the extension popup and press
+   **Test connection**.
+3. The local server and the hosted one are independent: each keeps its own
+   `status.json`. You cannot merge the two histories.
+
+Without a token the server refuses to start in public mode, so an accidentally exposed
+port is not readable by strangers.
+
 ---
 
 ## Updating
@@ -168,14 +203,17 @@ Whenever you replace the project with a newer version:
 This tool only reads your own accounts' usage data, available through your already-logged-in browser session; it does not bypass rate limits or automate message sending. Complying with Anthropic's Usage Policy is the user's own responsibility.
 
 **Why does port 8765 need to stay open?**
-The server and extension only talk to each other over `localhost:8765`. If that port is taken by another app, change the number to the same value in **all** of these places:
+The server and extension only talk to each other over `localhost:8765`. If that port is taken by another app, either set `CM_PORT` to another number (and put the same port in the extension popup — the URL there includes it), or change the hard-coded default in **all** of these places:
 
-- `server/server.py` (`PORT`)
+- `server/server.py` (`CM_PORT` / `PORT`)
 - `extension/manifest.json` and `extension/background.js`
 - `launcher.pyw` (`PORT`, Windows)
 - `install.sh` (`PORT`, Linux; run `bash install.sh` again afterwards)
 
 Then reload the extension and restart the server.
+
+**Can I run the server online?**
+Yes, optionally. The server only receives reports, so it can live on a free PythonAnywhere account, a small VPS, or behind a Cloudflare Tunnel. Set `CM_TOKEN`, add the public host to `CM_ALLOWED_HOSTS`, and put the URL and token in each extension popup. [DEPLOY.md](./DEPLOY.md) is the full setup guide, including the free route, curl checks and troubleshooting. Your local setup keeps working as before; the two servers do not share data.
 
 **Where is the data stored?**
 In `server/status.json`, next to the server itself, as plain JSON — entirely on your machine. It contains your chat text, so don't share it or commit/zip it (it is in `.gitignore`).
@@ -183,7 +221,7 @@ In `server/status.json`, next to the server itself, as plain JSON — entirely o
 If the file ever becomes unreadable, the server does not discard it: it keeps a copy named `status.json.corrupt-<date-time>` next to it so you can recover your data.
 
 **Why do I get `403 forbidden` from the server or the extension?**
-By design. The server only accepts requests whose `Host` is `localhost:8765` or `127.0.0.1:8765` and that come from the dashboard itself or the extension (or have no `Origin`, e.g. typing the address in the browser). Opening the dashboard via a LAN IP or another hostname, or requests from other websites, are rejected.
+By design. The server only accepts requests whose `Host` is `localhost:8765`, `127.0.0.1:8765`, or a host listed in `CM_ALLOWED_HOSTS`, and that come from the dashboard itself or the extension (or have no `Origin`, e.g. typing the address in the browser). Opening the dashboard via a LAN IP or another hostname, requests from other websites, and a hosted deployment whose `Host` is misspelled are rejected.
 
 **On Windows, the shortcut opens nothing or says the server did not start.**
 1) Open the log: type `%TEMP%\claude-monitor.log` in the Explorer address bar. 2) Common causes: port 8765 is used by another program (`netstat -ano | findstr :8765`), or Python was moved/uninstalled — run `install.bat` again. 3) On Linux/macOS, "Address already in use" after stopping the server no longer happens.
